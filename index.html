@@ -397,8 +397,8 @@ svg{display:block;width:100%;overflow:visible}
 </div>
 
 <div class="card" id="financierasCard" style="margin-bottom:14px">
-  <div class="c-head" style="margin-bottom:10px">
-    <span class="c-title">Financieras</span>
+  <div class="c-head" id="financierasHead" style="margin-bottom:10px;cursor:pointer;user-select:none" title="Clic para mostrar u ocultar la tabla completa">
+    <span class="c-title">Financieras <span id="finCaret" style="font-size:12px;color:var(--mut2)">▸</span></span>
     <span class="c-note" id="financierasNote"></span>
   </div>
   <div id="financierasWrap"></div>
@@ -5499,6 +5499,7 @@ function renderCheques(){
 // entidades con tasa cargada ese día (las filas TOTAL de la hoja no se usan).
 const FIN_URL='https://docs.google.com/spreadsheets/d/e/2PACX-1vSprHrNH9ri01Fnm3KJKMVR-sa6WgdVz6AnQIqgGqtVbc_cTdi_r3t7Wglr98OOjhkueuW2MH3BQm2c/pub?gid=1548787129&single=true&output=csv';
 let FIN={fechas:[],grupos:[]}; // fechas:[Date]; grupos:[{nombre,ents:[{nombre,vals:[num|null]}]}]
+let finDetalleAbierto=false; // v222: al inicio sólo tarjetas resumen; clic en título/tarjetas despliega la tabla completa
 let finEstado='cargando';
 function finParse(rows){
   const dRow=rows.findIndex(r=>r.slice(1).some(c=>/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(c).trim())));
@@ -5557,8 +5558,37 @@ function renderFinancieras(){
     const prom=FIN.fechas.map((_,j)=>{const vs=g.ents.map(e=>e.vals[j]).filter(v=>v!==null);return vs.length?vs.reduce((a,b)=>a+b,0)/vs.length:null;});
     body+=`<tr style="border-top:1px solid var(--line2);border-bottom:2px solid var(--line2)"><td style="${stick}padding:6px 10px;font-size:12px;font-weight:700">Promedio ${g.nombre==='SGR'?'SGR':g.nombre.toLowerCase()}</td>${FIN.fechas.map((_,j)=>celda(prom,j,true)).join('')}</tr>`;
   });
-  wrap.innerHTML=`<div style="overflow-x:auto" id="finScroll"><table class="tbl" style="border-collapse:collapse;min-width:100%;font-size:11.5px">${head}<tbody>${body}</tbody></table></div>
+  const detalleHtml=`<div style="overflow-x:auto" id="finScroll"><table class="tbl" style="border-collapse:collapse;min-width:100%;font-size:11.5px">${head}<tbody>${body}</tbody></table></div>
     <div style="font-size:10.5px;color:var(--mut2);margin-top:8px">En verde, la tasa más baja de cada día. ▲/▼ indican la variación contra la tasa anterior cargada de esa entidad. El promedio es simple, sobre las entidades con tasa cargada ese día. Tasas tal como figuran en la hoja de Finanzas.</div>`;
+  // Resumen (siempre visible): estado de tasas en la última fecha cargada
+  const jL=n-1, jP=n-2;
+  const todas=FIN.grupos.flatMap(g=>g.ents.map(e=>({nom:e.nombre,v:e.vals[jL]}))).filter(x=>x.v!==null);
+  const grp=(g,j)=>{const vs=j>=0?g.ents.map(e=>e.vals[j]).filter(v=>v!==null):[];return vs.length?vs.reduce((a,b)=>a+b,0)/vs.length:null;};
+  const box=(lbl,val,sub,col)=>`<div style="padding:10px 14px;border:1px solid var(--line2);border-radius:10px;background:var(--panel2);min-width:170px;flex:1">
+      <div style="font-size:10.5px;color:var(--mut2);text-transform:uppercase;letter-spacing:.08em">${lbl}</div>
+      <div style="font-family:'IBM Plex Mono',monospace;font-size:17px;font-weight:600;margin-top:3px;color:${col||'var(--tx)'}">${val}</div>
+      <div style="font-size:10.5px;color:var(--mut2);margin-top:2px">${sub}</div></div>`;
+  const varTxt=(a,b)=>{if(a===null||b===null)return '';const d=Math.round((a-b)*10)/10;return d>0?`<span style="color:#f87171"> ▲${d.toLocaleString('es-AR')}</span>`:d<0?`<span style="color:#3f9d6e"> ▼${Math.abs(d).toLocaleString('es-AR')}</span>`:' sin cambios';};
+  const fecha=chqFmt(FIN.fechas[jL]);
+  const cards=[];
+  if(todas.length){
+    const mn=todas.reduce((a,b)=>b.v<a.v?b:a), mx=todas.reduce((a,b)=>b.v>a.v?b:a);
+    cards.push(box('Tasa más baja · '+fecha,fmtT(mn.v),mn.nom,'#3f9d6e'));
+    cards.push(box('Tasa más alta · '+fecha,fmtT(mx.v),mx.nom,'#f87171'));
+  }
+  // Por grupo: último día con alguna tasa cargada (si el grupo no tiene tasas en la última fecha global usa su último día disponible) y el día anterior con datos
+  FIN.grupos.forEach(g=>{
+    let jg=-1;for(let j=n-1;j>=0;j--){if(grp(g,j)!==null){jg=j;break;}}
+    let jp=-1;for(let j=jg-1;j>=0;j--){if(grp(g,j)!==null){jp=j;break;}}
+    const v=jg>=0?grp(g,jg):null,p=jp>=0?grp(g,jp):null;
+    cards.push(box('Promedio '+(g.nombre==='SGR'?'SGR':g.nombre.toLowerCase()),v===null?'—':fmtT(v),v===null?'sin tasas cargadas':'al '+chqFmt(FIN.fechas[jg])+varTxt(v,p)+(p!==null?' vs '+chqFmt(FIN.fechas[jp]):'')));
+  });
+  const resumen=`<div data-fin-toggle="1" style="cursor:pointer;display:flex;flex-wrap:wrap;gap:10px">${cards.join('')}</div>`;
+  wrap.innerHTML=resumen+(finDetalleAbierto?`<div style="margin-top:12px">${detalleHtml}</div>`:'');
+  const caret=document.getElementById('finCaret'); if(caret) caret.textContent=finDetalleAbierto?'▾':'▸';
+  const tg=()=>{finDetalleAbierto=!finDetalleAbierto;renderFinancieras();};
+  const hd=document.getElementById('financierasHead'); if(hd) hd.onclick=tg;
+  wrap.querySelectorAll('[data-fin-toggle]').forEach(el=>{el.onclick=tg;});
   const sc=document.getElementById('finScroll'); if(sc) sc.scrollLeft=sc.scrollWidth;
 }
 
@@ -5948,3 +5978,6 @@ function renderProductosDetallado(){
 
 <!-- 221 - v221 desde 220: en el resumen de Top productos detallado se corrige el título cortado de la columna ("PRODUCTOS (T…"): pasa a llamarse PRODUCTOS (cantidad de productos del top de cada rubro) y se redistribuyen los anchos de columna (19/13/14/14/14/9/17%) para que se lea completo, igual que "% TOP 20 / RUBRO". Sin otros cambios. -->
 <!-- - breve descripcion de lo hecho: titulo de columna PRODUCTOS completo en el resumen de Top productos detallado -->
+
+<!-- 222 - v222 desde 221: la sección "Financieras" arranca reducida: sólo tarjetas resumen con el estado de las tasas en la última fecha cargada (tasa más baja y entidad, tasa más alta y entidad, promedio SGR y promedio financieras con la variación ▲/▼ contra el día anterior). Los promedios usan el último día con tasas cargadas de cada grupo. Clic en el título o en cualquier tarjeta despliega por debajo la tabla completa de tasas por entidad y día; otro clic la oculta. Caret ▸/▾ junto al título. La tabla no se modificó. -->
+<!-- - breve descripcion de lo hecho: Financieras colapsada con tarjetas resumen y tabla completa desplegable -->

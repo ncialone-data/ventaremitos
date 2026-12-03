@@ -388,6 +388,22 @@ svg{display:block;width:100%;overflow:visible}
 <div class="kpis" id="kpis"></div>
 <div id="kpiDetalleWrap"></div>
 
+<div class="card" id="chequesCard" style="margin-bottom:14px">
+  <div class="c-head" id="chequesHead" style="margin-bottom:10px;cursor:pointer;user-select:none" title="Clic para mostrar u ocultar el detalle">
+    <span class="c-title">Cheques recibidos <span id="chqCaret" style="font-size:12px;color:var(--mut2)">▸</span></span>
+    <span class="c-note" id="chequesNote"></span>
+  </div>
+  <div id="chequesWrap"></div>
+</div>
+
+<div class="card" id="financierasCard" style="margin-bottom:14px">
+  <div class="c-head" style="margin-bottom:10px">
+    <span class="c-title">Financieras</span>
+    <span class="c-note" id="financierasNote"></span>
+  </div>
+  <div id="financierasWrap"></div>
+</div>
+
 <div class="card" style="margin-bottom:14px">
   <div class="c-head" id="estadoDiarioHead" style="cursor:pointer;user-select:none">
     <span class="c-title">Estado de remito</span>
@@ -500,6 +516,14 @@ svg{display:block;width:100%;overflow:visible}
       <span class="c-note" id="prodNote"></span>
     </div>
     <div id="productos"></div>
+  </div>
+
+  <div class="card full" id="prodDetCard">
+    <div class="c-head" id="prodDetHead" style="cursor:pointer;user-select:none" title="Clic para desplegar o plegar todos los rubros">
+      <span class="c-title"><span id="prodDetCaret" style="font-size:12px;color:var(--mut2)">▸</span> Top productos detallado <span style="font-size:11px;color:var(--mut2);font-family:Outfit,sans-serif;font-weight:400">· top 20 por rubro · costo vs venta</span></span>
+      <span class="c-note" id="prodDetNote"></span>
+    </div>
+    <div id="prodDetallado"></div>
   </div>
 
   <div class="card">
@@ -720,6 +744,7 @@ const ESTREM_ROWS=[];
 // empGrupoFilter/empFilter/rubFilter igual que el resto del tablero. Ver processRawRows().
 // {mes,day,emp,rub,estado,cliente,vta}
 const KPIVTA_ROWS=[];
+const PRODDET_ROWS=[]; // v218: líneas Firmada/Ingresada/Reparto con producto, familia, venta, costo y cantidad (Top productos detallado)
 const REMIT_ROWS=[]; // archivo 200: TODOS los remitos (cualquier estado) con mes de FECHA de creación, para la tarjeta "Remitido del mes"
 let estDiaActiva=null; // {grupo,dayKey} del día actualmente desplegado en "Estado de remito" (uno solo a la vez)
 // Clientes expandidos dentro del detalle de un día/bucket de "Estado de remito" (pedido
@@ -986,6 +1011,7 @@ function render(){
   renderMonth(rowsNoMes().filter(d=>ACTIVOS.includes(d.e)));
   renderClientes(Rfirm,totalVta);
   renderProductos();
+  renderProductosDetallado(); // v218
   renderMargen(rowsNoMes().filter(d=>ACTIVOS.includes(d.e)));
   renderEstados(R,R.reduce((s,d)=>s+d.v,0));
   renderEstadoDiario();
@@ -1694,7 +1720,7 @@ function processRawRows(rawRows, sourceName) {
   EJEC_ROWS.length=0;
   FAM_ROWS.length=0;
   ESTREM_ROWS.length=0;
-  KPIVTA_ROWS.length=0; REMIT_ROWS.length=0;
+  KPIVTA_ROWS.length=0; REMIT_ROWS.length=0; PRODDET_ROWS.length=0;
   ORIG_CLI_ROWS.length=0;
   for(const k in REM_FECHA)delete REM_FECHA[k];
   ESTCLI_ROWS.length=0;
@@ -1826,6 +1852,7 @@ function processRawRows(rawRows, sourceName) {
     const pk = `${mes}|${prod}`;
     if(!pAgg[pk])pAgg[pk]={mes,prod,vta:0,qty:0};
     pAgg[pk].vta+=vta; pAgg[pk].qty+=qty;
+    if(['Firmada','Ingresada','Reparto'].includes(estado)){ const _pnD=String(r['PRODUCTO']||'').trim(); PRODDET_ROWS.push({mes,emp,rub,estado,prod,fam:FAM_LOOKUP[_pnD.split(/\s+/)[0].toUpperCase()]||'—',vta,cos,qty}); } // v218
     cnt++;
   }
   // Determinar último día con datos y construir AYER_DATA
@@ -4956,6 +4983,8 @@ const urlCli  = `https://docs.google.com/spreadsheets/d/e/2PACX-1vQso2UGt8oBIwOB
     render();
     renderGauges();
     renderGaugesDiario();
+    loadCheques(); // v211: cheques recibidos (fuente propia, tolerante a fallos)
+    loadFinancieras(); // v215: tasas de financieras/SGR (2da solapa de la hoja de Finanzas)
   } catch(err) {
     status.textContent = `⚠ Error al conectar: ${err.message}`;
     console.error(err);
@@ -5341,6 +5370,267 @@ function renderUtilidadAnualFamilias(){
     };
   });
 }
+
+// ── Archivo 211: sección "Cheques recibidos de clientes" ─────────────────────────────────────
+// Fuente: Google Sheets de cheques (1ra solapa "CARGA DE CHEQUES": Fecha Ingreso, N° Cheque, Fecha
+// Depósito, Cliente, Importe, Días, Cálculo). Independiente de los filtros de período/empresa/rubro.
+// Plazo promedio = PONDERADO por importe: suma(importe × días) / suma(importe). Umbral: CHQ_UMBRAL días.
+const CHQ_URL='https://docs.google.com/spreadsheets/d/e/2PACX-1vSprHrNH9ri01Fnm3KJKMVR-sa6WgdVz6AnQIqgGqtVbc_cTdi_r3t7Wglr98OOjhkueuW2MH3BQm2c/pub?output=csv';
+const CHQ_UMBRAL=30;
+let CHQ=[];                    // {fi,num,fd,cli,imp,dias}
+let chqDetalleAbierto=false; // v217: al inicio sólo se ven las tarjetas resumen; clic en título/tarjetas despliega el detalle
+let chqEstado='cargando';      // 'cargando' | 'ok' | 'error'
+let chqVista='clientes';       // 'clientes' | 'ingreso' | 'deposito'
+let chqSortCol='imp', chqSortDir='desc';
+const chqAbierto=new Set();
+function chqParseCsv(t){const rows=[];let r=[],f='',q=false;for(let i=0;i<t.length;i++){const c=t[i];if(q){if(c==='"'){if(t[i+1]==='"'){f+='"';i++;}else q=false;}else f+=c;}else if(c==='"')q=true;else if(c===','){r.push(f);f='';}else if(c==='\n'){r.push(f);rows.push(r);r=[];f='';}else if(c!=='\r')f+=c;}if(f||r.length){r.push(f);rows.push(r);}return rows;}
+function chqDate(s){const p=String(s||'').trim().split('/');if(p.length!==3)return null;const d=new Date(+p[2],+p[1]-1,+p[0]);return isNaN(d)?null:d;}
+const chqNum=s=>parseFloat(String(s||'').replace(/[$\s]/g,'').replace(/\./g,'').replace(',','.'))||0;
+const chqKey=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+const chqFmt=d=>String(d.getDate()).padStart(2,'0')+'/'+String(d.getMonth()+1).padStart(2,'0')+'/'+d.getFullYear();
+const chqDias=v=>Math.round(v).toLocaleString('es-AR'); // v212: plazo promedio redondeado, sin decimales
+async function loadCheques(){
+  try{
+    const res=await fetch(CHQ_URL);
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    const rows=chqParseCsv(await res.text());
+    CHQ=[];
+    rows.forEach(r=>{
+      const fi=chqDate(r[0]), fd=chqDate(r[2]), cli=String(r[3]||'').trim(), imp=chqNum(r[4]);
+      if(!fi||!fd||!cli||!imp) return;                       // filas vacías / encabezados / pie
+      const dias=r[5]!==''&&!isNaN(+r[5])?+r[5]:Math.max(0,Math.round((fd-fi)/864e5));
+      CHQ.push({fi,num:String(r[1]||'').trim(),fd,cli,imp,dias});
+    });
+    chqEstado='ok';
+  }catch(e){ console.error('[Cheques]',e); chqEstado='error'; }
+  renderCheques();
+}
+function _chqAgg(list){
+  const imp=list.reduce((a,c)=>a+c.imp,0), pond=list.reduce((a,c)=>a+c.imp*c.dias,0);
+  const largo=list.filter(c=>c.dias>CHQ_UMBRAL).reduce((a,c)=>a+c.imp,0);
+  return {n:list.length,imp,calc:pond,plazo:imp?pond/imp:0,pctLargo:imp?largo/imp*100:0}; // calc = suma(importe×días), igual a la columna Cálculo de la hoja (v213)
+}
+function _chqGroup(list,keyFn,labelFn){
+  const m={};
+  list.forEach(c=>{const k=keyFn(c);(m[k]=m[k]||{k,label:labelFn(c),rs:[]}).rs.push(c);});
+  return Object.values(m).map(g=>({...g,...(_chqAgg(g.rs))}));
+}
+function renderCheques(){
+  const wrap=document.getElementById('chequesWrap'); if(!wrap) return;
+  if(chqEstado==='cargando'){ wrap.innerHTML='<div style="font-size:12px;color:var(--mut)">Cargando cheques…</div>'; return; }
+  if(chqEstado==='error'){ wrap.innerHTML='<div style="font-size:12px;color:#f87171">No se pudo leer la hoja de cheques. Verificá que esté publicada en la web y probá "Actualizar datos".</div>'; return; }
+  if(!CHQ.length){ wrap.innerHTML='<div style="font-size:12px;color:var(--mut)">No hay cheques cargados.</div>'; return; }
+  const tot=_chqAgg(CHQ);
+  const note=document.getElementById('chequesNote');
+  const fi=CHQ.map(c=>c.fi.getTime()), fmin=new Date(Math.min(...fi)), fmax=new Date(Math.max(...fi));
+  if(note) note.textContent=`${CHQ.length.toLocaleString('es-AR')} cheques · ingresados ${chqFmt(fmin)}${+fmin===+fmax?'':' a '+chqFmt(fmax)} · promedio ponderado por importe`;
+  const red='#f87171', plazoCol=v=>v>CHQ_UMBRAL?red:'var(--tx)';
+  // Tarjetitas resumen + tramos de plazo
+  const tramos=[['0 a 30 días',c=>c.dias<=30],['31 a 60 días',c=>c.dias>30&&c.dias<=60],['61 a 90 días',c=>c.dias>60&&c.dias<=90],['Más de 90 días',c=>c.dias>90]];
+  const box=(lbl,val,sub,col)=>`<div style="padding:10px 14px;border:1px solid var(--line2);border-radius:10px;background:var(--panel2);min-width:150px;flex:1">
+      <div style="font-size:10.5px;color:var(--mut2);text-transform:uppercase;letter-spacing:.08em">${lbl}</div>
+      <div style="font-family:'IBM Plex Mono',monospace;font-size:17px;font-weight:600;margin-top:3px;color:${col||'var(--tx)'}">${val}</div>
+      <div style="font-size:10.5px;color:var(--mut2);margin-top:2px">${sub}</div></div>`;
+  const resumen=`<div data-chq-toggle="1" style="cursor:pointer"><div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px">
+    ${box('Total en cheques',fmtFull(tot.imp),tot.n+' cheques')}
+    ${box('Plazo promedio',chqDias(tot.plazo)+' días','ponderado por importe',plazoCol(tot.plazo))}
+    ${box('A más de '+CHQ_UMBRAL+' días',tot.pctLargo.toFixed(1)+'%','del importe total',tot.pctLargo>0?red:'var(--tx)')}
+  </div>
+  <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px">${tramos.map(([l,fn])=>{const a=_chqAgg(CHQ.filter(fn));return box(l,fmtFull(a.imp),a.n+' cheques · '+(tot.imp?(a.imp/tot.imp*100).toFixed(1):'0.0')+'% del importe',l.startsWith('0')?'var(--tx)':red);}).join('')}</div></div>`;
+  const sw=(v,l)=>`<button type="button" data-chq-vista="${v}" class="${chqVista===v?'on':''}" style="padding:4px 10px;font-size:10.5px">${l}</button>`;
+  const switchHtml=`<div class="seg" style="padding:3px;gap:2px;border-radius:8px;display:inline-flex;margin-bottom:10px">${sw('clientes','Por cliente')}${sw('ingreso','Por día de ingreso')}${sw('deposito','Por día de depósito')}</div>`;
+  // Filas
+  const cel=(v,al,ex)=>`<td style="padding:6px 8px;text-align:${al||'right'};font-family:'IBM Plex Mono',monospace;font-size:12px;${ex||''}">${v}</td>`;
+  const celS=(v,al,ex)=>`<td style="padding:4px 8px;text-align:${al||'right'};font-family:'IBM Plex Mono',monospace;font-size:11px;${ex||''}">${v}</td>`;
+  const filaAgg=(key,label,g,indent,small)=>{
+    const open=chqAbierto.has(key), f=small?celS:cel;
+    return `<tr data-chq-key="${encodeURIComponent(key)}" style="cursor:pointer;border-bottom:1px solid var(--line)${open&&!small?';background:rgba(96,165,250,.08)':''}">
+      <td style="padding:${small?4:6}px 8px ${small?4:6}px ${indent}px;font-size:${small?11.5:12}px;${small?'':'font-weight:600;'}white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${open?'▾':'▸'} ${label}</td>
+      ${f(g.n,'right','color:var(--mut2)')}${f(fmtFull(g.imp),'right',small?'':'font-weight:700')}${f(chqDias(g.plazo)+' d','right','color:'+plazoCol(g.plazo)+';font-weight:600')}${f(g.pctLargo.toFixed(0)+'%','right','color:'+(g.pctLargo>0?red:'var(--mut2)'))}${f(fmtFull(g.calc),'right','color:var(--mut2)')}
+    </tr>`;
+  };
+  const filasCheque=(rs,indent)=>rs.slice().sort((a,b)=>b.dias-a.dias||b.imp-a.imp).map(c=>`<tr style="border-bottom:1px solid var(--line);background:rgba(96,165,250,.04)">
+      <td style="padding:3px 8px 3px ${indent}px;font-size:11px;color:var(--mut2);white-space:nowrap">N° ${c.num||'—'} <span style="opacity:.7">· ingreso ${chqFmt(c.fi)} · depósito ${chqFmt(c.fd)}</span></td>
+      ${celS('','right')}${celS(fmtFull(c.imp),'right')}${celS(c.dias+' d','right','color:'+plazoCol(c.dias)+';font-weight:600')}${celS(c.dias>CHQ_UMBRAL?'▲ largo':'','right','color:'+red+';font-size:10px')}${celS(fmtFull(c.imp*c.dias),'right','color:var(--mut2)')}
+    </tr>`).join('');
+  let head1, body='';
+  if(chqVista==='clientes'){
+    head1='CLIENTE';
+    const gs=_chqGroup(CHQ,c=>c.cli,c=>c.cli);
+    const cmps={cli:(a,b)=>a.label.localeCompare(b.label,'es'),n:(a,b)=>a.n-b.n,imp:(a,b)=>a.imp-b.imp,plazo:(a,b)=>a.plazo-b.plazo,pct:(a,b)=>a.pctLargo-b.pctLargo,calc:(a,b)=>a.calc-b.calc};
+    const cmp=cmps[chqSortCol]||cmps.imp;
+    gs.sort((a,b)=>chqSortDir==='asc'?cmp(a,b):-cmp(a,b));
+    gs.forEach(g=>{const k='c|'+g.k;body+=filaAgg(k,g.label,g,8,false);if(chqAbierto.has(k))body+=filasCheque(g.rs,28);});
+  } else {
+    const porIngreso=chqVista==='ingreso';
+    head1=porIngreso?'FECHA DE INGRESO':'FECHA DE DEPÓSITO';
+    const dk=porIngreso?(c=>chqKey(c.fi)):(c=>chqKey(c.fd));
+    const dl=porIngreso?(c=>chqFmt(c.fi)):(c=>chqFmt(c.fd));
+    const gs=_chqGroup(CHQ,dk,dl).sort((a,b)=>porIngreso?(a.k<b.k?1:-1):(a.k<b.k?-1:1));
+    gs.forEach(g=>{
+      const k=(porIngreso?'i|':'d|')+g.k;body+=filaAgg(k,g.label,g,8,false);
+      if(chqAbierto.has(k)) _chqGroup(g.rs,c=>c.cli,c=>c.cli).sort((a,b)=>b.imp-a.imp).forEach(cg=>{
+        const k2=k+'|'+cg.k;body+=filaAgg(k2,cg.label,cg,26,true);if(chqAbierto.has(k2))body+=filasCheque(cg.rs,46);
+      });
+    });
+  }
+  const th=(lbl,col,al)=>`<th ${chqVista==='clientes'?`data-chq-col="${col}"`:''} style="padding:5px 8px;text-align:${al};font-weight:600;${chqVista==='clientes'?'cursor:pointer;user-select:none;':''}color:${chqVista==='clientes'&&chqSortCol===col?'var(--acc)':'var(--tx)'}">${lbl}${chqVista==='clientes'&&chqSortCol===col?(chqSortDir==='asc'?' ▲':' ▼'):''}</th>`;
+  const detalle=chqDetalleAbierto?switchHtml+`<table class="tbl" style="width:100%;border-collapse:collapse;table-layout:fixed;font-size:11.5px">
+    <colgroup><col style="width:30%"><col style="width:9%"><col style="width:16%"><col style="width:12%"><col style="width:12%"><col style="width:21%"></colgroup>
+    <thead><tr style="border-bottom:1px solid var(--line2)">${th(head1,'cli','left')}${th('CHEQUES','n','right')}${th('IMPORTE','imp','right')}${th('PLAZO PROM.','plazo','right')}${th('% +'+CHQ_UMBRAL+' días','pct','right')}${th('CÁLCULO','calc','right')}</tr></thead>
+    <tbody>${body}</tbody>
+    <tfoot><tr style="border-top:2px solid var(--line2);font-weight:700">
+      <td style="padding:6px 8px">Total general</td>${cel(tot.n,'right')}${cel(fmtFull(tot.imp),'right')}${cel(chqDias(tot.plazo)+' d','right','color:'+plazoCol(tot.plazo))}${cel(tot.pctLargo.toFixed(0)+'%','right','color:'+(tot.pctLargo>0?red:'inherit'))}${cel(fmtFull(tot.calc),'right')}
+    </tr></tfoot></table>`:'';
+  wrap.innerHTML=resumen+(chqDetalleAbierto?`<div style="margin-top:2px">${detalle}</div>`:'');
+  const caret=document.getElementById('chqCaret'); if(caret) caret.textContent=chqDetalleAbierto?'▾':'▸';
+  const tg=()=>{chqDetalleAbierto=!chqDetalleAbierto;renderCheques();};
+  const hd=document.getElementById('chequesHead'); if(hd) hd.onclick=tg;
+  wrap.querySelectorAll('[data-chq-toggle]').forEach(el=>{el.onclick=tg;});
+  wrap.querySelectorAll('button[data-chq-vista]').forEach(b=>{b.onclick=()=>{chqVista=b.dataset.chqVista;renderCheques();};});
+  wrap.querySelectorAll('tr[data-chq-key]').forEach(tr=>{tr.onclick=()=>{const k=decodeURIComponent(tr.dataset.chqKey);if(chqAbierto.has(k))chqAbierto.delete(k);else chqAbierto.add(k);renderCheques();};});
+  wrap.querySelectorAll('th[data-chq-col]').forEach(th=>{th.onclick=()=>{const c=th.dataset.chqCol;if(chqSortCol===c)chqSortDir=chqSortDir==='asc'?'desc':'asc';else{chqSortCol=c;chqSortDir=c==='cli'?'asc':'desc';}renderCheques();};});
+}
+
+// ── Archivo 215: sección "Financieras" ────────────────────────────────────────────────────────
+// Fuente: 2da solapa (FINANCIERAS) de la hoja de Finanzas. Es una grilla: filas = entidades (SGR y
+// FINANCIERAS), columnas = fechas, celdas = tasa (ej. "40%"). Se muestra la misma información, sin
+// asumir el tipo de tasa (aún no confirmado). Los TOTALES se calculan como promedio simple de las
+// entidades con tasa cargada ese día (las filas TOTAL de la hoja no se usan).
+const FIN_URL='https://docs.google.com/spreadsheets/d/e/2PACX-1vSprHrNH9ri01Fnm3KJKMVR-sa6WgdVz6AnQIqgGqtVbc_cTdi_r3t7Wglr98OOjhkueuW2MH3BQm2c/pub?gid=1548787129&single=true&output=csv';
+let FIN={fechas:[],grupos:[]}; // fechas:[Date]; grupos:[{nombre,ents:[{nombre,vals:[num|null]}]}]
+let finEstado='cargando';
+function finParse(rows){
+  const dRow=rows.findIndex(r=>r.slice(1).some(c=>/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(c).trim())));
+  if(dRow<0) return {fechas:[],grupos:[]};
+  const cols=[];rows[dRow].forEach((c,i)=>{if(i>0&&/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(c).trim()))cols.push(i);});
+  const fechas=cols.map(i=>chqDate(rows[dRow][i]));
+  const grupos=[];let g=null;
+  for(let i=dRow+1;i<rows.length;i++){
+    const r=rows[i],nom=String(r[0]||'').trim(), up=nom.toUpperCase();
+    if(!nom) continue;
+    const vacio=cols.every(ci=>String(r[ci]||'').trim()==='');
+    if(up.startsWith('TOTAL')) continue;                       // totales de la hoja: se recalculan
+    if((up==='SGR'||up==='FINANCIERAS')&&vacio){g={nombre:nom,ents:[]};grupos.push(g);continue;}
+    if(!g){g={nombre:'ENTIDADES',ents:[]};grupos.push(g);}
+    g.ents.push({nombre:nom,vals:cols.map(ci=>{const t=String(r[ci]||'').trim().replace('%','').replace(',','.');const v=parseFloat(t);return t===''||isNaN(v)?null:v;})});
+  }
+  return {fechas,grupos};
+}
+async function loadFinancieras(){
+  try{
+    const res=await fetch(FIN_URL);
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    FIN=finParse(chqParseCsv(await res.text()));
+    finEstado='ok';
+  }catch(e){ console.error('[Financieras]',e); finEstado='error'; }
+  renderFinancieras();
+}
+function renderFinancieras(){
+  const wrap=document.getElementById('financierasWrap'); if(!wrap) return;
+  if(finEstado==='cargando'){ wrap.innerHTML='<div style="font-size:12px;color:var(--mut)">Cargando tasas…</div>'; return; }
+  if(finEstado==='error'){ wrap.innerHTML='<div style="font-size:12px;color:#f87171">No se pudo leer la solapa FINANCIERAS. Verificá que esté publicada en la web y probá "Actualizar datos".</div>'; return; }
+  if(!FIN.fechas.length||!FIN.grupos.length){ wrap.innerHTML='<div style="font-size:12px;color:var(--mut)">No hay tasas cargadas.</div>'; return; }
+  const n=FIN.fechas.length;
+  const note=document.getElementById('financierasNote');
+  if(note) note.textContent=`${n} ${n===1?'día':'días'} · ${chqFmt(FIN.fechas[0])}${n>1?' a '+chqFmt(FIN.fechas[n-1]):''}`;
+  const fmtT=v=>(Math.round(v*10)/10).toLocaleString('es-AR')+'%';
+  // Tasa más baja de cada día entre todas las entidades con tasa
+  const min=FIN.fechas.map((_,j)=>{const vs=FIN.grupos.flatMap(g=>g.ents.map(e=>e.vals[j])).filter(v=>v!==null);return vs.length?Math.min(...vs):null;});
+  const celda=(vals,j,esProm)=>{
+    const v=vals[j];
+    if(v===null||v===undefined) return `<td style="padding:6px 10px;text-align:right;color:var(--mut2);font-family:'IBM Plex Mono',monospace;font-size:12px">—</td>`;
+    let prev=null;for(let k=j-1;k>=0;k--){if(vals[k]!==null&&vals[k]!==undefined){prev=vals[k];break;}}
+    const d=prev===null?0:Math.round((v-prev)*10)/10;
+    const flecha=d>0?`<span style="color:#f87171;font-size:10px"> ▲${d.toLocaleString('es-AR')}</span>`:d<0?`<span style="color:#3f9d6e;font-size:10px"> ▼${Math.abs(d).toLocaleString('es-AR')}</span>`:'';
+    const mejor=!esProm&&min[j]!==null&&v===min[j];
+    return `<td style="padding:6px 10px;text-align:right;font-family:'IBM Plex Mono',monospace;font-size:12px;${esProm?'font-weight:700;':''}${mejor?'color:#3f9d6e;font-weight:700;':''}">${fmtT(v)}${flecha}</td>`;
+  };
+  const stick='position:sticky;left:0;background:var(--panel);z-index:1;';
+  const head=`<thead><tr style="border-bottom:1px solid var(--line2)"><th style="${stick}padding:5px 10px;text-align:left;font-weight:600;min-width:170px">ENTIDAD</th>${FIN.fechas.map(f=>`<th style="padding:5px 10px;text-align:right;font-weight:600;white-space:nowrap">${chqFmt(f)}</th>`).join('')}</tr></thead>`;
+  let body='';
+  FIN.grupos.forEach(g=>{
+    body+=`<tr style="background:rgba(96,165,250,.08)"><td colspan="${n+1}" style="padding:6px 10px;font-size:11px;font-weight:700;letter-spacing:.08em;color:var(--mut2)">${g.nombre}</td></tr>`;
+    g.ents.forEach(e=>{
+      body+=`<tr style="border-bottom:1px solid var(--line)"><td style="${stick}padding:6px 10px;font-size:12px">${e.nombre}</td>${FIN.fechas.map((_,j)=>celda(e.vals,j,false)).join('')}</tr>`;
+    });
+    const prom=FIN.fechas.map((_,j)=>{const vs=g.ents.map(e=>e.vals[j]).filter(v=>v!==null);return vs.length?vs.reduce((a,b)=>a+b,0)/vs.length:null;});
+    body+=`<tr style="border-top:1px solid var(--line2);border-bottom:2px solid var(--line2)"><td style="${stick}padding:6px 10px;font-size:12px;font-weight:700">Promedio ${g.nombre==='SGR'?'SGR':g.nombre.toLowerCase()}</td>${FIN.fechas.map((_,j)=>celda(prom,j,true)).join('')}</tr>`;
+  });
+  wrap.innerHTML=`<div style="overflow-x:auto" id="finScroll"><table class="tbl" style="border-collapse:collapse;min-width:100%;font-size:11.5px">${head}<tbody>${body}</tbody></table></div>
+    <div style="font-size:10.5px;color:var(--mut2);margin-top:8px">En verde, la tasa más baja de cada día. ▲/▼ indican la variación contra la tasa anterior cargada de esa entidad. El promedio es simple, sobre las entidades con tasa cargada ese día. Tasas tal como figuran en la hoja de Finanzas.</div>`;
+  const sc=document.getElementById('finScroll'); if(sc) sc.scrollLeft=sc.scrollWidth;
+}
+
+// ── Archivo 218/220: sección "Top productos detallado" ───────────────────────────────────────
+// Rentabilidad (costo vs precio de venta) de los 20 productos más vendidos de cada RUBRO, con su
+// FAMILIA (columna FAMILIA de LISTADO PRODUCTOS). Estados: Firmada + Ingresada + Reparto. Respeta
+// período y empresa; si hay un rubro filtrado sólo muestra ese rubro. Fuente: PRODDET_ROWS.
+// v220: arranca PLEGADA — resumen por rubro en columnas de tabla; clic en el título de la sección
+// despliega/pliega todos los rubros, clic en un rubro despliega/pliega su top 20.
+const pdAbiertos=new Set(); // rubros desplegados
+function renderProductosDetallado(){
+  const wrap=document.getElementById('prodDetallado'); if(!wrap) return;
+  let r=PRODDET_ROWS;
+  if(mesFilter) r=r.filter(d=>d.mes===mesFilter);
+  if(empGrupoFilter){const _c=EMP_GRUPOS[empGrupoFilter]||[];r=r.filter(d=>_c.includes(d.emp));}
+  if(empFilter) r=r.filter(d=>d.emp===empFilter);
+  if(rubFilter) r=r.filter(d=>d.rub===rubFilter);
+  const note=document.getElementById('prodDetNote');
+  if(note) note.textContent=`${mesFilter?(MLBL[mesFilter]||mesFilter):'año completo'} · ${empFilter||'todas las empresas'} · Firmada+Ingresada+Reparto`;
+  const caret=document.getElementById('prodDetCaret');
+  const head=document.getElementById('prodDetHead');
+  if(!r.length){ wrap.innerHTML='<div style="color:var(--mut);padding:20px;text-align:center">Sin datos</div>'; if(caret)caret.textContent='▸'; return; }
+  const porRubro={};
+  r.forEach(d=>{(porRubro[d.rub]=porRubro[d.rub]||[]).push(d);});
+  const oporCol=u=>u>=50?'var(--acc)':u>=30?'#f59e0b':'#f87171';
+  const fmtN=v=>Math.round(v).toLocaleString('es-AR');
+  const rent=(v,c)=>v>0?(v-c)/v*100:0;
+  const rubros=Object.entries(porRubro).map(([rub,rs])=>({rub,rs,vta:rs.reduce((a,d)=>a+d.vta,0),cos:rs.reduce((a,d)=>a+d.cos,0)})).sort((a,b)=>b.vta-a.vta);
+  const th=(l,al)=>`<th style="padding:5px 8px;text-align:${al};font-weight:600">${l}</th>`;
+  const td=(v,al,ex)=>`<td style="padding:5px 8px;text-align:${al};font-family:'IBM Plex Mono',monospace;font-size:11.5px;${ex||''}">${v}</td>`;
+  const tdR=(v,al,ex)=>`<td style="padding:7px 8px;text-align:${al};font-family:'IBM Plex Mono',monospace;font-size:12px;${ex||''}">${v}</td>`;
+  const detalle=g=>{
+    const m={};
+    g.rs.forEach(d=>{const k=d.prod||'(sin producto)';(m[k]=m[k]||{prod:k,fam:d.fam,vta:0,cos:0,qty:0});m[k].vta+=d.vta;m[k].cos+=d.cos;m[k].qty+=d.qty;});
+    const top=Object.values(m).sort((a,b)=>b.vta-a.vta).slice(0,20);
+    const tv=top.reduce((a,p)=>a+p.vta,0), tc=top.reduce((a,p)=>a+p.cos,0), tq=top.reduce((a,p)=>a+p.qty,0);
+    const filas=top.map((p,i)=>{const u=p.vta-p.cos,rt=rent(p.vta,p.cos);return `<tr style="border-bottom:1px solid var(--line)">
+      ${td(i+1,'left','color:var(--mut2)')}
+      <td style="padding:5px 8px;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${String(p.prod).replace(/"/g,'&quot;')}">${p.prod}</td>
+      <td style="padding:5px 8px;font-size:11px;color:var(--mut2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${p.fam||'—'}</td>
+      ${td(fmtN(p.qty),'right','color:var(--mut2)')}${td(fmtFull(p.cos),'right','color:var(--mut)')}${td(fmtFull(p.vta),'right')}${td(fmtFull(u),'right')}${td(rt.toFixed(1)+'%','right','font-weight:700;color:'+oporCol(rt))}
+    </tr>`;}).join('');
+    return {top,tv,html:`<table class="tbl" style="width:100%;border-collapse:collapse;table-layout:fixed;font-size:11.5px">
+        <colgroup><col style="width:4%"><col style="width:30%"><col style="width:12%"><col style="width:8%"><col style="width:12%"><col style="width:14%"><col style="width:12%"><col style="width:8%"></colgroup>
+        <thead><tr style="border-bottom:1px solid var(--line2)">${th('#','left')}${th('PRODUCTO','left')}${th('FAMILIA','left')}${th('CANT.','right')}${th('COSTO','right')}${th('VENTA','right')}${th('UTILIDAD','right')}${th('RENT.','right')}</tr></thead>
+        <tbody>${filas}</tbody>
+        <tfoot><tr style="border-top:2px solid var(--line2);font-weight:700"><td></td><td style="padding:6px 8px">Total top ${top.length}</td><td></td>${td(fmtN(tq),'right')}${td(fmtFull(tc),'right')}${td(fmtFull(tv),'right')}${td(fmtFull(tv-tc),'right')}${td(rent(tv,tc).toFixed(1)+'%','right','color:'+oporCol(rent(tv,tc)))}</tr></tfoot>
+      </table>`};
+  };
+  let body='';
+  rubros.forEach(g=>{
+    const abierto=pdAbiertos.has(g.rub);
+    const d=detalle(g);
+    const rt=rent(g.vta,g.cos);
+    body+=`<tr data-pd-rub="${encodeURIComponent(g.rub)}" style="cursor:pointer;border-bottom:1px solid var(--line)${abierto?';background:rgba(96,165,250,.08)':''}">
+      <td style="padding:7px 8px;font-size:12.5px;font-weight:700;letter-spacing:.04em">${abierto?'▾':'▸'} ${g.rub}</td>
+      ${tdR(d.top.length,'right','color:var(--mut2)')}${tdR(fmtFull(g.cos),'right','color:var(--mut)')}${tdR(fmtFull(g.vta),'right')}${tdR(fmtFull(g.vta-g.cos),'right')}${tdR(rt.toFixed(1)+'%','right','font-weight:700;color:'+oporCol(rt))}${tdR((g.vta?d.tv/g.vta*100:0).toFixed(0)+'%','right','color:var(--mut2)')}
+    </tr>`;
+    if(abierto) body+=`<tr><td colspan="7" style="padding:4px 8px 14px 24px;background:rgba(96,165,250,.04)">${d.html}</td></tr>`;
+  });
+  const tv=rubros.reduce((a,g)=>a+g.vta,0), tc=rubros.reduce((a,g)=>a+g.cos,0);
+  wrap.innerHTML=`<table class="tbl" style="width:100%;border-collapse:collapse;table-layout:fixed;font-size:11.5px">
+    <colgroup><col style="width:19%"><col style="width:13%"><col style="width:14%"><col style="width:14%"><col style="width:14%"><col style="width:9%"><col style="width:17%"></colgroup>
+    <thead><tr style="border-bottom:1px solid var(--line2)">${th('RUBRO','left')}${th('PRODUCTOS','right')}${th('COSTO','right')}${th('VENTA','right')}${th('UTILIDAD','right')}${th('RENT.','right')}${th('% TOP 20 / RUBRO','right')}</tr></thead>
+    <tbody>${body}</tbody>
+    <tfoot><tr style="border-top:2px solid var(--line2);font-weight:700"><td style="padding:7px 8px">Total general</td><td></td>${tdR(fmtFull(tc),'right')}${tdR(fmtFull(tv),'right')}${tdR(fmtFull(tv-tc),'right')}${tdR(rent(tv,tc).toFixed(1)+'%','right','color:'+oporCol(rent(tv,tc)))}<td></td></tr></tfoot>
+  </table>`;
+  const todos=rubros.every(g=>pdAbiertos.has(g.rub));
+  if(caret) caret.textContent=todos?'▾':'▸';
+  if(head) head.onclick=()=>{ if(todos) pdAbiertos.clear(); else rubros.forEach(g=>pdAbiertos.add(g.rub)); renderProductosDetallado(); };
+  wrap.querySelectorAll('[data-pd-rub]').forEach(h=>{h.onclick=()=>{const k=decodeURIComponent(h.dataset.pdRub);if(pdAbiertos.has(k))pdAbiertos.delete(k);else pdAbiertos.add(k);renderProductosDetallado();};});
+}
 </script>
 </body>
 </html>
@@ -5625,3 +5915,36 @@ function renderUtilidadAnualFamilias(){
 
 <!-- 210 - v210 desde 209: se revierte el cambio (1) de la v209: con un rubro elegido, el listado de clientes vuelve a ordenarse por IMPORTE de suma total de mayor a menor (igual que sin rubro, como en la v208), y ya no por cantidad de pedidos. Se mantiene el cambio (2) de la v209: los pedidos de cada cliente desplegado van de mayor a menor por DÍAS pendientes. Los encabezados CLIENTE/IMPORTE siguen permitiendo ordenar manualmente. -->
 <!-- - breve descripcion de lo hecho: clientes ordenados por importe total de mayor a menor tambien con rubro elegido -->
+
+<!-- 211 - v211 desde 210: nueva sección "Cheques recibidos de clientes" ubicada arriba, debajo de las tarjetas KPI (y su detalle desplegable). Nueva fuente de datos: Google Sheets de cheques (1ra solapa CARGA DE CHEQUES: Fecha Ingreso, N° Cheque, Fecha Depósito, Cliente, Importe, Días, Cálculo), leída con fetch tolerante a fallos en cada "Actualizar datos"; independiente de los filtros de período/empresa/rubro. Muestra: resumen (total en cheques, plazo promedio PONDERADO por importe = suma(importe×días)/suma(importe), % del importe a más de 30 días) y tramos de plazo (0-30, 31-60, 61-90, +90 días con importe y %). Tabla con 3 vistas: Por cliente (cheques, importe, plazo promedio, % a +30 días; clic en el cliente despliega todos sus cheques con N°, ingreso, depósito, importe y días; encabezados ordenables), Por día de ingreso (a cuántos días pagan lo recibido cada día: clic en el día → clientes → cheques) y Por día de depósito (mismo esquema, orden cronológico: sirve para el flujo de cobros). Umbral de 30 días (CHQ_UMBRAL): plazos mayores en rojo. Desplegables múltiples, un clic abre y otro cierra. La solapa FINANCIERAS (gid 1548787129) todavía NO se incorpora: queda para una próxima versión tras el análisis. -->
+<!-- - breve descripcion de lo hecho: nueva seccion Cheques recibidos de clientes con plazos por cliente, por dia de ingreso y por dia de deposito -->
+
+<!-- 212 - v212 desde 211: en la sección Cheques recibidos de clientes (a) el encabezado de la última columna pasa de "% A +30 D" a "% +30 días"; (b) los plazos promedio (columna PLAZO PROM., tarjeta resumen y total general) se muestran redondeados, sin decimales. Sin otros cambios. -->
+<!-- - breve descripcion de lo hecho: encabezado % +30 días y plazo promedio sin decimales en Cheques -->
+
+<!-- 213 - v213 desde 212: en la sección Cheques recibidos de clientes se agrega la columna CÁLCULO a continuación de "% +30 días", en las 3 vistas (Por cliente, Por día de ingreso y Por día de depósito), en filas de resumen, filas de cliente, filas de cheque y total general. Cálculo = importe × días de plazo (igual a la columna G "Cálculo" de la hoja de Finanzas: =SI.ERROR(SI(Y(E<>"";F<>"");E*F;"");"")); en agrupaciones es la suma de los cálculos de sus cheques. Dividido por el importe total da el plazo promedio ponderado. La columna es ordenable en la vista Por cliente. Anchos de columna redistribuidos. -->
+<!-- - breve descripcion de lo hecho: columna CÁLCULO (importe x dias) en las 3 vistas de Cheques -->
+
+<!-- 214 - v214 desde 213: el título de la sección pasa de "Cheques recibidos de clientes" a "Cheques recibidos". Sin otros cambios. -->
+<!-- - breve descripcion de lo hecho: titulo de la seccion Cheques recibidos -->
+
+<!-- 215 - v215 desde 214: nueva sección "Financieras", debajo de "Cheques recibidos". Fuente: 2da solapa (gid 1548787129, FINANCIERAS) de la hoja de Finanzas, leída con fetch tolerante a fallos en cada "Actualizar datos". Muestra la misma información de la hoja como tabla: filas = entidades agrupadas en SGR y FINANCIERAS, columnas = fechas (de la más antigua a la más reciente, con scroll horizontal y columna ENTIDAD fija), celdas = tasa tal como figura (no se asume si es anual/mensual: tipo de tasa sin confirmar). En verde la tasa más baja de cada día entre todas las entidades; ▲/▼ con la variación contra la tasa anterior cargada de esa entidad; celdas sin dato con "—". Las filas TOTAL de la hoja no se usan: cada grupo muestra su "Promedio" calculado como promedio simple de las entidades con tasa cargada ese día. Contenido pedido: sólo tabla de tasas por entidad y día (sin gráfico, ni costo financiero de cheques, ni recargo por plazo por ahora). -->
+<!-- - breve descripcion de lo hecho: nueva seccion Financieras con tabla de tasas por entidad y dia -->
+
+<!-- 216 - v216 desde 215: en la sección Financieras se suaviza el tono de verde (de #4ade80 a #3f9d6e) usado para resaltar la tasa más baja del día y las flechas ▼ de baja. Sin otros cambios. -->
+<!-- - breve descripcion de lo hecho: verde mas suave en la tabla de Financieras -->
+
+<!-- 217 - v217 desde 216: la sección "Cheques recibidos" arranca colapsada: sólo se ven las tarjetas KPI resumen (total, plazo promedio, % a más de 30 días y los 4 tramos de plazo). Al hacer clic en el título o en cualquiera de las tarjetas se despliega por debajo el detalle (selector Por cliente / Por día de ingreso / Por día de depósito y la tabla); otro clic en el título o en las tarjetas lo vuelve a ocultar. Un caret ▸/▾ junto al título indica el estado. Los clics dentro de la tabla no pliegan la sección. Sin otros cambios. -->
+<!-- - breve descripcion de lo hecho: Cheques recibidos arranca solo con tarjetas KPI y el detalle se despliega con clic -->
+
+<!-- 218 - v218 desde 217: nueva sección "Top productos detallado", justo debajo de Top clientes/Top productos y encima de Mix por rubro/Mix por empresa (ancho completo). Muestra, por RUBRO (Papelera, Otros, Catering, etc., ordenados por venta), los 20 productos más vendidos con: posición, producto, FAMILIA (columna FAMILIA de LISTADO PRODUCTOS; "—" si no tiene), cantidad, venta, costo, utilidad ($) y rentabilidad % (verde ≥50%, ámbar ≥30%, rojo <30%, mismo criterio que las tablas Mix), más una fila "Total top 20". Cada bloque indica la venta y rentabilidad del rubro completo y qué % de la venta del rubro representa el top 20, y se pliega/despliega con clic en el título del rubro. Estados: Firmada + Ingresada + Reparto. Respeta período y empresa; si hay un rubro filtrado sólo se muestra ese bloque. Mes/día según FEC. ACT. (o FECHA) igual que el resto. Nuevo arreglo PRODDET_ROWS cargado en processRawRows; productos agrupados por nombre (sin código, como Top productos). -->
+<!-- - breve descripcion de lo hecho: nueva seccion Top productos detallado con top 20 por rubro, familia y rentabilidad -->
+
+<!-- 219 - v219 desde 218: en Top productos detallado el orden de columnas pasa a PRODUCTO, FAMILIA, CANT., COSTO, VENTA, UTILIDAD, RENT. (COSTO antes de VENTA), en filas, encabezado y fila de total. Sin otros cambios. -->
+<!-- - breve descripcion de lo hecho: columna COSTO antes de VENTA en Top productos detallado -->
+
+<!-- 220 - v220 desde 219: "Top productos detallado" arranca plegada. Se ve un resumen por rubro como tabla (RUBRO, productos del top, COSTO, VENTA, UTILIDAD, RENT. y % que representa el top 20 sobre la venta del rubro, con fila de Total general). Clic en el título de la sección despliega todos los rubros (o los pliega si ya estaban todos abiertos); clic en el nombre de un rubro despliega/pliega únicamente su tabla de top 20 productos (con familia, cantidad, costo, venta, utilidad y rentabilidad), pudiendo abrir varios a la vez. Caret ▸/▾ junto al título. Mismos datos, filtros y estados que la v218/v219. -->
+<!-- - breve descripcion de lo hecho: Top productos detallado plegada con resumen por rubro en columnas y despliegue por rubro o total -->
+
+<!-- 221 - v221 desde 220: en el resumen de Top productos detallado se corrige el título cortado de la columna ("PRODUCTOS (T…"): pasa a llamarse PRODUCTOS (cantidad de productos del top de cada rubro) y se redistribuyen los anchos de columna (19/13/14/14/14/9/17%) para que se lea completo, igual que "% TOP 20 / RUBRO". Sin otros cambios. -->
+<!-- - breve descripcion de lo hecho: titulo de columna PRODUCTOS completo en el resumen de Top productos detallado -->

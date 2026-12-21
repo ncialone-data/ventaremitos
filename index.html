@@ -5432,7 +5432,8 @@ function renderCheques(){
   const _cobro=d=>{const x=new Date(d.getFullYear(),d.getMonth(),d.getDate());const w=x.getDay();if(w===6)x.setDate(x.getDate()+2);else if(w===0)x.setDate(x.getDate()+1);return chqKey(x);};
   const DIAS_SEM=['Domingo','Lunes','Martes','Miércoles','Jueves','Viernes','Sábado'];
   const proxDias=[];
-  for(const x=new Date(_hoy);proxDias.length<5;x.setDate(x.getDate()+1)){const w=x.getDay();if(w>0&&w<6)proxDias.push(new Date(x));}
+  // v225 (pedido 21/12/2026): se extiende a 10 días hábiles → 2da fila con los días hábiles 6 a 10 (la semana siguiente)
+  for(const x=new Date(_hoy);proxDias.length<10;x.setDate(x.getDate()+1)){const w=x.getDay();if(w>0&&w<6)proxDias.push(new Date(x));}
   proxDias.forEach((d,i)=>{const k=chqKey(d);FILT['d'+i]=c=>_cobro(c.fd)===k;FILT_LBL['d'+i]='Cheques a cobrar el '+DIAS_SEM[d.getDay()].toLowerCase()+' '+chqFmt(d);});
   const abierto=chqFiltro!==null&&!!FILT[chqFiltro];
   const base=abierto?CHQ.filter(FILT[chqFiltro]):CHQ;
@@ -5453,8 +5454,10 @@ function renderCheques(){
     ${box('A más de '+CHQ_UMBRAL+' días',tot.pctLargo.toFixed(1)+'%','del importe total',tot.pctLargo>0?red:'var(--tx)','mas30')}
   </div>
   <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px">${tramos.map(([l,fn],ti)=>{const a=_chqAgg(CHQ.filter(fn));return box(l,fmtFull(a.imp),a.n+' cheques · '+(tot.imp?(a.imp/tot.imp*100).toFixed(1):'0.0')+'% del importe',l.startsWith('0')?'var(--tx)':red,'t'+ti);}).join('')}</div>
-  <div style="font-size:10.5px;color:var(--mut2);text-transform:uppercase;letter-spacing:.12em;margin:2px 0 6px">Cobros de los próximos días hábiles · por fecha de depósito</div>
-  <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px">${proxDias.map((d,i)=>{const a=_chqAgg(CHQ.filter(FILT['d'+i]));return box((+d===+_hoy?'Hoy · ':'')+DIAS_SEM[d.getDay()]+' '+chqFmt(d).slice(0,5),fmtFull(a.imp),a.n?a.n+(a.n===1?' cheque':' cheques'):'sin cheques',a.n?'var(--teal)':'var(--mut)','d'+i);}).join('')}</div></div>`;
+  ${[[0,'Cobros de los próximos 5 días hábiles'],[5,'Cobros de los 5 días hábiles siguientes']].map(([ini,tit])=>{
+    const ds=proxDias.slice(ini,ini+5), totF=_chqAgg(CHQ.filter(c=>ds.some((d,j)=>FILT['d'+(ini+j)](c))));
+    return `<div style="font-size:10.5px;color:var(--mut2);text-transform:uppercase;letter-spacing:.12em;margin:2px 0 6px">${tit} · ${chqFmt(ds[0]).slice(0,5)} a ${chqFmt(ds[4]).slice(0,5)} · por fecha de depósito · <span style="font-family:'IBM Plex Mono',monospace;color:var(--tx)">${fmtFull(totF.imp)}</span></div>
+  <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px">${ds.map((d,j)=>{const i=ini+j,a=_chqAgg(CHQ.filter(FILT['d'+i]));return box((+d===+_hoy?'Hoy · ':'')+DIAS_SEM[d.getDay()]+' '+chqFmt(d).slice(0,5),fmtFull(a.imp),a.n?a.n+(a.n===1?' cheque':' cheques'):'sin cheques',a.n?'var(--teal)':'var(--mut)','d'+i);}).join('')}</div>`;}).join('')}</div>`;
   const sw=(v,l)=>`<button type="button" data-chq-vista="${v}" class="${chqVista===v?'on':''}" style="padding:4px 10px;font-size:10.5px">${l}</button>`;
   const switchHtml=`<div class="seg" style="padding:3px;gap:2px;border-radius:8px;display:inline-flex;margin-bottom:10px">${sw('clientes','Por cliente')}${sw('ingreso','Por día de ingreso')}${sw('deposito','Por día de depósito')}</div>`;
   // Filas
@@ -6006,3 +6009,6 @@ function renderProductosDetallado(){
 
 <!-- 224 - v224 desde 223: en "Cheques recibidos" se agrega una 3ra fila de tarjetas con lo que se cobra en cada uno de los próximos 5 días hábiles (lunes a viernes, desde hoy si hoy es hábil), según la fecha de depósito de cada cheque. Un cheque con fecha de depósito en sábado o domingo cuenta como cobro del lunes siguiente; no se contemplan feriados. Cada tarjeta muestra día, fecha, importe y cantidad de cheques, y funciona igual que las demás: clic filtra el listado desplegado a los cheques de ese día (con la línea "Mostrando…"), otro clic lo cierra. El filtro por tramos (0 a 30, 31 a 60, 61 a 90, más de 90 días) ya existía desde la v223 y no se modificó. -->
 <!-- - breve descripcion de lo hecho: fila de tarjetas con cobros de cheques de los proximos 5 dias habiles que filtran el listado -->
+
+<!-- 225 - v225 desde 224: en "Cheques recibidos" se agrega una 4ta fila de tarjetas con los cobros de los 5 días hábiles siguientes (días hábiles 6 a 10 contando desde hoy; abriendo un lunes coincide con la semana que viene completa, de lunes a viernes). Misma regla que la v224: fecha de depósito en sábado o domingo cuenta para el lunes siguiente y no se contemplan feriados. Cada fila de cobros lleva en su título el rango de fechas y el importe total de esos 5 días. Las tarjetas nuevas filtran el listado desplegado igual que las demás (clic abre el detalle de ese día, otro clic lo cierra). -->
+<!-- - breve descripcion de lo hecho: segunda fila de cobros de cheques con los 5 dias habiles de la semana siguiente -->
